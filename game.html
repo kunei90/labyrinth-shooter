@@ -1,0 +1,1002 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Labyrinth Shooter</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    overflow: hidden;
+    font-family: monospace;
+  }
+  canvas {
+    display: block;
+    cursor: crosshair;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+// ─── Constants ───────────────────────────────────────────────────────────────
+const TILE = 32;
+const COLS = 31;
+const ROWS = 21;
+const CANVAS_W = COLS * TILE;  // 992
+const CANVAS_H = ROWS * TILE;  // 672
+
+const PLAYER_SPEED = 160;
+const BULLET_SPEED = 400;
+const BULLET_RANGE = 480;
+const PLAYER_RADIUS = 10;
+const ENEMY_RADIUS = 10;
+
+const LIGHT_RADIUS = 140;
+const GLOWING_LIGHT_RAD = 90;
+const SHADOW_VISIBLE_RAD = 60;
+
+const PLAYER_MAX_HP = 5;
+const ENEMY_DAMAGE_COOLDOWN = 1.0;
+
+const ENEMY_TYPES = {
+  GLOWING: { speed: 70,  hp: 2, detectRange: 200, color: '#ff8800', lightRad: GLOWING_LIGHT_RAD },
+  SHADOW:  { speed: 110, hp: 1, detectRange: 240, color: '#9900cc', lightRad: 0 }
+};
+
+const WALL = 1, FLOOR = 0, END = 2;
+
+// ─── Canvas Setup ────────────────────────────────────────────────────────────
+const canvas = document.getElementById('game');
+canvas.width  = CANVAS_W;
+canvas.height = CANVAS_H;
+const ctx = canvas.getContext('2d');
+
+const lightCanvas = document.createElement('canvas');
+lightCanvas.width  = CANVAS_W;
+lightCanvas.height = CANVAS_H;
+const lightCtx = lightCanvas.getContext('2d');
+
+// ─── Audio System ─────────────────────────────────────────────────────────────
+let audioCtx = null;
+let masterGain = null;
+let musicGain = null;
+let musicRunning = false;
+
+function ensureAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 1.0;
+    masterGain.connect(audioCtx.destination);
+
+    musicGain = audioCtx.createGain();
+    musicGain.gain.value = 0.13;
+    musicGain.connect(masterGain);
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+// ── Synthesis helpers ──────────────────────────────────────────────────────
+function playTone(freq, type, duration, gainVal, freqEnd, delay = 0) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime + delay;
+  const osc = audioCtx.createOscillator();
+  const g   = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(Math.max(freq, 1), t);
+  if (freqEnd !== undefined)
+    osc.frequency.exponentialRampToValueAtTime(Math.max(freqEnd, 1), t + duration);
+  g.gain.setValueAtTime(gainVal, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + duration);
+  osc.connect(g);
+  g.connect(masterGain);
+  osc.start(t);
+  osc.stop(t + duration + 0.01);
+}
+
+function playNoise(duration, gainVal, filterFreq, delay = 0) {
+  if (!audioCtx) return;
+  const t       = audioCtx.currentTime + delay;
+  const samples = Math.ceil(audioCtx.sampleRate * duration);
+  const buf     = audioCtx.createBuffer(1, samples, audioCtx.sampleRate);
+  const data    = buf.getChannelData(0);
+  for (let i = 0; i < samples; i++) data[i] = Math.random() * 2 - 1;
+  const src    = audioCtx.createBufferSource();
+  src.buffer   = buf;
+  const filt   = audioCtx.createBiquadFilter();
+  filt.type    = 'bandpass';
+  filt.frequency.value = filterFreq;
+  filt.Q.value = 1.5;
+  const g      = audioCtx.createGain();
+  g.gain.setValueAtTime(gainVal, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + duration);
+  src.connect(filt);
+  filt.connect(g);
+  g.connect(masterGain);
+  src.start(t);
+  src.stop(t + duration + 0.01);
+}
+
+// ── Sound effects ──────────────────────────────────────────────────────────
+function sfxShoot() {
+  ensureAudio();
+  // Sharp "pew" — high square wave that drops fast + noise click
+  playTone(900, 'square', 0.07, 0.12, 200);
+  playNoise(0.04, 0.06, 5000);
+}
+
+function sfxEnemyDie(type) {
+  ensureAudio();
+  if (type === 'GLOWING') {
+    // Hot crackle — descending sawtooth crunch + noise burst
+    playTone(280, 'sawtooth', 0.18, 0.18, 40);
+    playNoise(0.18, 0.22, 1800);
+  } else {
+    // Shadow death — ghostly wail that spirals down
+    playTone(740,  'sine', 0.35, 0.15, 90);
+    playTone(520,  'sine', 0.30, 0.09, 70, 0.06);
+    playNoise(0.2, 0.06, 600, 0.08);
+  }
+}
+
+function sfxShadowScream() {
+  ensureAudio();
+  // Distorted shriek — rapid pitch wobble + harsh noise
+  playTone(1400, 'sawtooth', 0.45, 0.20, 180);
+  playTone(900,  'square',   0.30, 0.12, 120, 0.06);
+  playNoise(0.3, 0.14, 2800, 0.12);
+}
+
+function sfxPlayerHurt() {
+  ensureAudio();
+  playNoise(0.22, 0.28, 700);
+  playTone(140, 'sawtooth', 0.22, 0.18, 70);
+}
+
+function sfxLevelComplete() {
+  ensureAudio();
+  // Ascending D-major arpeggio fanfare
+  const notes = [293.66, 369.99, 440, 587.33, 880, 1174.66];
+  notes.forEach((f, i) => {
+    playTone(f,     'sine',     0.35, 0.18, f,     i * 0.085);
+    playTone(f * 2, 'triangle', 0.22, 0.07, f * 2, i * 0.085);
+  });
+  // Final shimmer
+  playNoise(0.4, 0.06, 4000, notes.length * 0.085);
+}
+
+// ── Background music ───────────────────────────────────────────────────────
+// D natural minor scale: D3 D4 E4 F4 G4 A4 Bb4 C5 D5
+const MELODY_NOTES = [146.83, 293.66, 329.63, 349.23, 392, 440, 466.16, 523.25, 587.33];
+
+function startMusic() {
+  ensureAudio();
+  if (musicRunning) return;
+  musicRunning = true;
+
+  // Bass drone — two detuned triangle waves (D2 / A2)
+  [[73.42, 74.1], [110, 110.6]].forEach(([f1, f2]) => {
+    [f1, f2].forEach(f => {
+      const osc = audioCtx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = f;
+      const g = audioCtx.createGain();
+      g.gain.value = 0.38;
+      osc.connect(g);
+      g.connect(musicGain);
+      osc.start();
+    });
+  });
+
+  // Slow LFO tremolo on overall music volume (0.08 → 0.18, period ~8 s)
+  const lfo = audioCtx.createOscillator();
+  const lfoGain = audioCtx.createGain();
+  lfo.frequency.value = 0.12;
+  lfoGain.gain.value = 0.04;
+  lfo.connect(lfoGain);
+  lfoGain.connect(musicGain.gain);
+  lfo.start();
+
+  // Pad — D minor chord (D3 F3 A3 D4), very soft sines
+  [146.83, 174.61, 220, 293.66].forEach((f, i) => {
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.value = f + (i % 2 === 0 ? 0.25 : -0.25);
+    const g = audioCtx.createGain();
+    g.gain.value = 0.12;
+    osc.connect(g);
+    g.connect(musicGain);
+    osc.start();
+  });
+
+  // Kick off the melody sequencer
+  scheduleMelodyNote();
+}
+
+function scheduleMelodyNote() {
+  if (!musicRunning || !audioCtx) return;
+  const freq = MELODY_NOTES[Math.floor(Math.random() * MELODY_NOTES.length)];
+  const now  = audioCtx.currentTime;
+  const dur  = 0.7 + Math.random() * 0.9;
+
+  const osc = audioCtx.createOscillator();
+  const g   = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.value = freq;
+  // Soft attack, long fade
+  g.gain.setValueAtTime(0.0001, now);
+  g.gain.linearRampToValueAtTime(0.22, now + 0.08);
+  g.gain.setValueAtTime(0.22,        now + dur * 0.55);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+  osc.connect(g);
+  g.connect(musicGain);
+  osc.start(now);
+  osc.stop(now + dur + 0.05);
+
+  // Next note: 1.2 – 3.8 s later
+  setTimeout(scheduleMelodyNote, 1200 + Math.random() * 2600);
+}
+
+// ─── State ───────────────────────────────────────────────────────────────────
+let state = {};
+
+function loadHighScore() {
+  return parseInt(localStorage.getItem('labyHighScore') || '0', 10);
+}
+function saveHighScore(s) {
+  localStorage.setItem('labyHighScore', String(s));
+}
+
+// ─── Maze Generation ─────────────────────────────────────────────────────────
+function generateMaze() {
+  const grid = [];
+  for (let r = 0; r < ROWS; r++) {
+    grid[r] = [];
+    for (let c = 0; c < COLS; c++) {
+      grid[r][c] = WALL;
+    }
+  }
+
+  // DFS backtracking — only odd cells are "rooms"
+  const visited = [];
+  for (let r = 0; r < ROWS; r++) visited[r] = new Array(COLS).fill(false);
+
+  function carve(r, c) {
+    visited[r][c] = true;
+    grid[r][c] = FLOOR;
+    const dirs = shuffle([[-2,0],[2,0],[0,-2],[0,2]]);
+    for (const [dr, dc] of dirs) {
+      const nr = r + dr, nc = c + dc;
+      if (nr > 0 && nr < ROWS-1 && nc > 0 && nc < COLS-1 && !visited[nr][nc]) {
+        // carve wall between
+        grid[r + dr/2][c + dc/2] = FLOOR;
+        carve(nr, nc);
+      }
+    }
+  }
+  carve(1, 1);
+
+  return grid;
+}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+// ─── Enemy Spawning ───────────────────────────────────────────────────────────
+function spawnEnemies(grid, startPos, level) {
+  const enemies = [];
+  const count = 3 + level * 2;
+  const types = Object.keys(ENEMY_TYPES);
+  const minDist = TILE * 5;
+  const maxAttempts = 200;
+
+  for (let i = 0; i < count; i++) {
+    let placed = false;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const c = Math.floor(Math.random() * COLS);
+      const r = Math.floor(Math.random() * ROWS);
+      if (grid[r][c] !== FLOOR) continue;
+      const wx = c * TILE + TILE / 2;
+      const wy = r * TILE + TILE / 2;
+      const dx = wx - startPos.x, dy = wy - startPos.y;
+      if (Math.sqrt(dx*dx + dy*dy) < minDist) continue;
+      const type = types[Math.floor(Math.random() * types.length)];
+      const tdata = ENEMY_TYPES[type];
+      enemies.push({
+        x: wx, y: wy,
+        type,
+        hp: tdata.hp,
+        speed: tdata.speed,
+        detectRange: tdata.detectRange,
+        damageCooldown: 0,
+        lightRad: tdata.lightRad,
+        detecting: false   // tracks whether enemy has spotted player yet
+      });
+      placed = true;
+      break;
+    }
+    // if not placed, skip — avoid infinite loop
+  }
+  return enemies;
+}
+
+// ─── Init / Advance / Restart ────────────────────────────────────────────────
+// Four maze corners as [row, col] — start is always top-left (index 0)
+const CORNERS = [
+  [1,      1     ],  // top-left  (always start)
+  [1,      COLS-2],  // top-right
+  [ROWS-2, 1     ],  // bottom-left
+  [ROWS-2, COLS-2],  // bottom-right
+];
+
+function makeStartEnd(grid) {
+  // Start: top-left corner
+  const [sr, sc] = CORNERS[0];
+  const startPos = { x: sc * TILE + TILE/2, y: sr * TILE + TILE/2 };
+
+  // End: random from the other 3 corners
+  const [er, ec] = CORNERS[1 + Math.floor(Math.random() * 3)];
+  grid[er][ec] = END;
+  const endPos = { x: ec * TILE + TILE/2, y: er * TILE + TILE/2 };
+
+  return { startPos, endPos };
+}
+
+function initGame() {
+  const highScore = loadHighScore();
+  const grid = generateMaze();
+  const { startPos, endPos } = makeStartEnd(grid);
+
+  state = {
+    phase: 'PLAYING',
+    level: 1,
+    score: 0,
+    highScore,
+    grid,
+    startPos,
+    endPos,
+    player: { x: startPos.x, y: startPos.y, hp: PLAYER_MAX_HP, damageCooldown: 0 },
+    enemies: spawnEnemies(grid, startPos, 1),
+    bullets: [],
+    mouse: { x: CANVAS_W/2, y: CANVAS_H/2 },
+    keys: {}
+  };
+}
+
+function advanceLevel() {
+  state.score++;
+  if (state.score > state.highScore) {
+    state.highScore = state.score;
+    saveHighScore(state.highScore);
+  }
+  state.level++;
+  const grid = generateMaze();
+  const { startPos, endPos } = makeStartEnd(grid);
+  state.grid = grid;
+  state.startPos = startPos;
+  state.endPos = endPos;
+  state.player.x = startPos.x;
+  state.player.y = startPos.y;
+  state.player.hp = Math.min(state.player.hp + 1, PLAYER_MAX_HP); // small heal
+  state.enemies = spawnEnemies(grid, startPos, state.level);
+  state.bullets = [];
+  state.phase = 'PLAYING';
+}
+
+function restartGame() {
+  initGame();
+}
+
+// ─── Collision / Movement ────────────────────────────────────────────────────
+function tileAt(grid, wx, wy) {
+  const c = Math.floor(wx / TILE);
+  const r = Math.floor(wy / TILE);
+  if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return WALL;
+  return grid[r][c];
+}
+
+function isPassable(t) { return t === FLOOR || t === END; }
+
+function resolveMovement(entity, dx, dy, grid, radius) {
+  // X axis
+  const nx = entity.x + dx;
+  const probeX1 = tileAt(grid, nx + radius, entity.y);
+  const probeX2 = tileAt(grid, nx - radius, entity.y);
+  const probeX3 = tileAt(grid, nx + radius, entity.y + radius);
+  const probeX4 = tileAt(grid, nx - radius, entity.y + radius);
+  const probeX5 = tileAt(grid, nx + radius, entity.y - radius);
+  const probeX6 = tileAt(grid, nx - radius, entity.y - radius);
+  if (isPassable(probeX1) && isPassable(probeX2) &&
+      isPassable(probeX3) && isPassable(probeX4) &&
+      isPassable(probeX5) && isPassable(probeX6)) {
+    entity.x = nx;
+  }
+
+  // Y axis
+  const ny = entity.y + dy;
+  const probeY1 = tileAt(grid, entity.x, ny + radius);
+  const probeY2 = tileAt(grid, entity.x, ny - radius);
+  const probeY3 = tileAt(grid, entity.x + radius, ny + radius);
+  const probeY4 = tileAt(grid, entity.x - radius, ny + radius);
+  const probeY5 = tileAt(grid, entity.x + radius, ny - radius);
+  const probeY6 = tileAt(grid, entity.x - radius, ny - radius);
+  if (isPassable(probeY1) && isPassable(probeY2) &&
+      isPassable(probeY3) && isPassable(probeY4) &&
+      isPassable(probeY5) && isPassable(probeY6)) {
+    entity.y = ny;
+  }
+}
+
+// ─── Update Functions ────────────────────────────────────────────────────────
+function updatePlayer(dt) {
+  const p = state.player;
+  let dx = 0, dy = 0;
+  const k = state.keys;
+  if (k['w'] || k['arrowup'])    dy -= 1;
+  if (k['s'] || k['arrowdown'])  dy += 1;
+  if (k['a'] || k['arrowleft'])  dx -= 1;
+  if (k['d'] || k['arrowright']) dx += 1;
+
+  if (dx !== 0 && dy !== 0) {
+    const inv = 1 / Math.sqrt(2);
+    dx *= inv; dy *= inv;
+  }
+
+  resolveMovement(p, dx * PLAYER_SPEED * dt, dy * PLAYER_SPEED * dt, state.grid, PLAYER_RADIUS);
+
+  if (p.damageCooldown > 0) p.damageCooldown -= dt;
+}
+
+function updateEnemies(dt) {
+  const p = state.player;
+  for (const e of state.enemies) {
+    const dx = p.x - e.x, dy = p.y - e.y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+
+    if (dist < e.detectRange && dist > 0) {
+      // Shadow scream — fires once when shadow first detects player
+      /*if (e.type === 'SHADOW' && !e.detecting) {
+        e.detecting = true;
+        sfxShadowScream();
+      }   */
+      const speed = e.speed * dt;
+      resolveMovement(e, (dx/dist)*speed, (dy/dist)*speed, state.grid, ENEMY_RADIUS);
+    } else {
+      if (e.type === 'SHADOW') e.detecting = false; // reset if player moves away
+    }
+
+
+
+    // Damage player on contact
+    if (dist < PLAYER_RADIUS + ENEMY_RADIUS) {
+      if (p.damageCooldown <= 0) {
+        p.hp--;
+        p.damageCooldown = ENEMY_DAMAGE_COOLDOWN;
+        sfxPlayerHurt();
+      }
+    }
+
+    if (e.damageCooldown > 0) e.damageCooldown -= dt;
+  }
+}
+
+function updateBullets(dt) {
+  const toRemove = [];
+  for (let i = 0; i < state.bullets.length; i++) {
+    const b = state.bullets[i];
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.distanceTraveled += Math.sqrt((b.vx*dt)**2 + (b.vy*dt)**2);
+
+    // Hit wall
+    const t = tileAt(state.grid, b.x, b.y);
+    if (t === WALL || b.distanceTraveled > BULLET_RANGE) {
+      toRemove.push(i);
+      continue;
+    }
+
+    // Hit enemy
+    let hitEnemy = false;
+    for (let j = state.enemies.length - 1; j >= 0; j--) {
+      const e = state.enemies[j];
+      const ddx = b.x - e.x, ddy = b.y - e.y;
+      if (Math.sqrt(ddx*ddx + ddy*ddy) < ENEMY_RADIUS + 4) {
+        e.hp--;
+        if (e.hp <= 0) {
+          sfxEnemyDie(e.type);
+          state.enemies.splice(j, 1);
+        }
+        hitEnemy = true;
+        break;
+      }
+    }
+    if (hitEnemy) toRemove.push(i);
+  }
+  // Remove from back to front
+  for (let i = toRemove.length - 1; i >= 0; i--) {
+    state.bullets.splice(toRemove[i], 1);
+  }
+}
+
+function checkLevelComplete() {
+  const p = state.player;
+  const e = state.endPos;
+  const dx = p.x - e.x, dy = p.y - e.y;
+  if (Math.sqrt(dx*dx + dy*dy) < PLAYER_RADIUS + TILE/2) {
+    state.phase = 'LEVEL_COMPLETE';
+    sfxLevelComplete();
+  }
+}
+
+function checkDeath() {
+  if (state.player.hp <= 0) {
+    state.phase = 'DEAD';
+    if (state.score > state.highScore) {
+      state.highScore = state.score;
+      saveHighScore(state.highScore);
+    }
+  }
+}
+
+// ─── Rendering ───────────────────────────────────────────────────────────────
+let time = 0;
+
+function render() {
+  // 1. Background
+  ctx.fillStyle = '#111';
+  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+  if (state.phase === 'START') {
+    drawStartScreen();
+    return;
+  }
+
+  // 2. Tiles
+  drawMaze();
+
+  // 3. Enemies
+  drawEnemies();
+
+  // 4. Player
+  drawPlayer();
+
+  // 5. Bullets
+  drawBullets();
+
+  // 6. Lighting
+  drawLighting();
+
+  // 7. HUD (after lighting so always visible)
+  drawHUD();
+
+  if (state.phase === 'LEVEL_COMPLETE') drawLevelCompleteOverlay();
+  if (state.phase === 'DEAD')           drawDeadOverlay();
+  if (state.phase === 'PAUSED')         drawPauseOverlay();
+}
+
+function drawMaze() {
+  const pulse = 0.5 + 0.5 * Math.sin(time * 3);
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const t = state.grid[r][c];
+      const x = c * TILE, y = r * TILE;
+      if (t === WALL) {
+        ctx.fillStyle = '#1a0a2e';
+      } else if (t === FLOOR) {
+        ctx.fillStyle = '#2a1a3e';
+      } else { // END
+        const g = Math.floor(60 + pulse * 60);
+        ctx.fillStyle = `rgb(0,${g+100},0)`;
+      }
+      ctx.fillRect(x, y, TILE, TILE);
+    }
+  }
+}
+
+function drawEnemies() {
+  for (const e of state.enemies) {
+    const p = state.player;
+    const dx = e.x - p.x, dy = e.y - p.y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+
+    if (e.type === 'SHADOW') {
+      ctx.globalAlpha = dist < SHADOW_VISIBLE_RAD ? 1.0 : 0.15;
+      ctx.fillStyle = '#9900cc';
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, ENEMY_RADIUS, 0, Math.PI * 2);
+      ctx.fill();
+      // Purple halo when close
+      if (dist < SHADOW_VISIBLE_RAD) {
+        ctx.strokeStyle = 'rgba(180,0,255,0.5)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, ENEMY_RADIUS + 5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1.0;
+    } else {
+      // GLOWING — always visible, orange with animated halo
+      const haloSize = 6 + 3 * Math.sin(time * 4 + e.x);
+      ctx.fillStyle = 'rgba(255,140,0,0.25)';
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, ENEMY_RADIUS + haloSize, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff8800';
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, ENEMY_RADIUS, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawPlayer() {
+  const p = state.player;
+  // Damage flash
+  const flash = p.damageCooldown > 0 && Math.floor(p.damageCooldown * 8) % 2 === 0;
+  ctx.fillStyle = flash ? '#ff4444' : '#4499ff';
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, PLAYER_RADIUS, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#88ccff';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Aim line toward mouse
+  const mx = state.mouse.x, my = state.mouse.y;
+  const dx = mx - p.x, dy = my - p.y;
+  const len = Math.sqrt(dx*dx + dy*dy);
+  if (len > 0) {
+    const nx = dx/len, ny = dy/len;
+    ctx.strokeStyle = 'rgba(136,204,255,0.4)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(p.x + nx * PLAYER_RADIUS, p.y + ny * PLAYER_RADIUS);
+    ctx.lineTo(p.x + nx * 30, p.y + ny * 30);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+
+function drawBullets() {
+  ctx.fillStyle = '#ffee00';
+  for (const b of state.bullets) {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+    // small glow
+    ctx.fillStyle = 'rgba(255,220,0,0.3)';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffee00';
+  }
+}
+
+// ─── Raycasting Visibility ────────────────────────────────────────────────────
+// Cast NUM_RAYS rays from (px,py) and return the wall-clipped endpoints.
+// Result is used to build a visibility polygon that can't see through walls.
+const NUM_RAYS = 720;  // higher = smoother polygon edges
+const RAY_STEP = 2;    // pixels per march step
+
+function computeVisibilityPolygon(px, py, grid, radius) {
+  const pts = new Float32Array(NUM_RAYS * 2);
+  for (let i = 0; i < NUM_RAYS; i++) {
+    const angle = (i / NUM_RAYS) * Math.PI * 2;
+    const rdx = Math.cos(angle);
+    const rdy = Math.sin(angle);
+    let rx = px, ry = py;
+    for (let d = RAY_STEP; d <= radius; d += RAY_STEP) {
+      const tx = px + rdx * d;
+      const ty = py + rdy * d;
+      if (tileAt(grid, tx, ty) === WALL) break;
+      rx = tx; ry = ty;
+    }
+    pts[i * 2]     = rx;
+    pts[i * 2 + 1] = ry;
+  }
+  return pts;
+}
+
+function drawLighting() {
+  // Fill with near-opaque darkness
+  lightCtx.fillStyle = 'rgba(0,0,0,0.97)';
+  lightCtx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+  lightCtx.globalCompositeOperation = 'destination-out';
+
+  // ── Player visibility polygon (wall-aware) ──────────────────────────────
+  const p = state.player;
+  const visPts = computeVisibilityPolygon(p.x, p.y, state.grid, LIGHT_RADIUS);
+
+  // Radial gradient: full cut at center, fades to nothing at radius edge
+  const grad = lightCtx.createRadialGradient(p.x, p.y, 0, p.x, p.y, LIGHT_RADIUS);
+  grad.addColorStop(0,    'rgba(0,0,0,1)');
+  grad.addColorStop(0.78, 'rgba(0,0,0,0.92)');
+  grad.addColorStop(1,    'rgba(0,0,0,0)');
+  lightCtx.fillStyle = grad;
+
+  lightCtx.beginPath();
+  lightCtx.moveTo(visPts[0], visPts[1]);
+  for (let i = 1; i < NUM_RAYS; i++) lightCtx.lineTo(visPts[i*2], visPts[i*2+1]);
+  lightCtx.closePath();
+  lightCtx.fill();
+
+  // ── Glowing enemy light (simple circle — they emit ambient light) ───────
+  for (const e of state.enemies) {
+    if (e.type === 'GLOWING') {
+      const eg = lightCtx.createRadialGradient(e.x, e.y, 0, e.x, e.y, e.lightRad);
+      eg.addColorStop(0,   'rgba(0,0,0,0.9)');
+      eg.addColorStop(0.6, 'rgba(0,0,0,0.5)');
+      eg.addColorStop(1,   'rgba(0,0,0,0)');
+      lightCtx.fillStyle = eg;
+      lightCtx.beginPath();
+      lightCtx.arc(e.x, e.y, e.lightRad, 0, Math.PI * 2);
+      lightCtx.fill();
+    }
+  }
+
+  // CRITICAL: reset composite operation
+  lightCtx.globalCompositeOperation = 'source-over';
+
+  // Overlay darkness on main canvas
+  ctx.drawImage(lightCanvas, 0, 0);
+}
+
+function drawHUD() {
+  const p = state.player;
+  const barW = 120, barH = 14;
+  const bx = 12, by = 12;
+
+  // HP background
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(bx - 2, by - 2, barW + 4, barH + 4);
+
+  // HP fill
+  const hpFrac = p.hp / PLAYER_MAX_HP;
+  const hpColor = hpFrac > 0.5 ? '#44ff44' : hpFrac > 0.25 ? '#ffaa00' : '#ff2222';
+  ctx.fillStyle = hpColor;
+  ctx.fillRect(bx, by, barW * hpFrac, barH);
+
+  // HP border
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx, by, barW, barH);
+
+  // HP pips
+  for (let i = 1; i < PLAYER_MAX_HP; i++) {
+    ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+    ctx.beginPath();
+    ctx.moveTo(bx + (barW / PLAYER_MAX_HP) * i, by);
+    ctx.lineTo(bx + (barW / PLAYER_MAX_HP) * i, by + barH);
+    ctx.stroke();
+  }
+
+  // Text
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 13px monospace';
+  ctx.fillText(`HP: ${p.hp}/${PLAYER_MAX_HP}`, bx + barW + 10, by + barH - 2);
+
+  // Level & Score
+  ctx.fillStyle = '#cccccc';
+  ctx.font = '13px monospace';
+  ctx.fillText(`Level: ${state.level}`, bx, by + barH + 16);
+  ctx.fillText(`Score: ${state.score}`, bx, by + barH + 32);
+  ctx.fillText(`Best:  ${state.highScore}`, bx, by + barH + 48);
+
+  // Controls hint (small)
+  ctx.fillStyle = 'rgba(150,150,150,0.6)';
+  ctx.font = '11px monospace';
+  ctx.fillText('WASD move  Click shoot  ESC pause', CANVAS_W - 270, CANVAS_H - 10);
+}
+
+function centeredText(text, y, size, color) {
+  ctx.font = `bold ${size}px monospace`;
+  ctx.fillStyle = color;
+  const w = ctx.measureText(text).width;
+  ctx.fillText(text, (CANVAS_W - w) / 2, y);
+}
+
+function drawStartScreen() {
+  ctx.fillStyle = '#111';
+  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+  // Animated title glow
+  const glow = 0.7 + 0.3 * Math.sin(time * 2);
+  ctx.shadowColor = `rgba(80,180,255,${glow})`;
+  ctx.shadowBlur = 20;
+  centeredText('LABYRINTH SHOOTER', CANVAS_H/2 - 80, 36, '#88ccff');
+  ctx.shadowBlur = 0;
+
+  centeredText('Navigate the maze. Reach the green exit.', CANVAS_H/2 - 30, 14, '#aaaaaa');
+  centeredText('WASD to move   Mouse to aim   Click to shoot', CANVAS_H/2, 14, '#888888');
+  centeredText('Glowing enemies are visible — Shadow enemies lurk in darkness!', CANVAS_H/2 + 28, 13, '#cc8844');
+
+  const pulse2 = 0.5 + 0.5 * Math.sin(time * 3);
+  ctx.fillStyle = `rgba(136,204,255,${pulse2})`;
+  ctx.font = 'bold 18px monospace';
+  const startText = 'CLICK or SPACE to Start';
+  ctx.fillText(startText, (CANVAS_W - ctx.measureText(startText).width) / 2, CANVAS_H/2 + 80);
+
+  const hs = loadHighScore();
+  if (hs > 0) {
+    centeredText(`High Score: ${hs}`, CANVAS_H/2 + 120, 14, '#ffcc44');
+  }
+}
+
+function drawLevelCompleteOverlay() {
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+  ctx.shadowColor = 'rgba(0,255,80,0.8)';
+  ctx.shadowBlur = 15;
+  centeredText('LEVEL COMPLETE!', CANVAS_H/2 - 50, 32, '#44ff88');
+  ctx.shadowBlur = 0;
+  centeredText(`Score: ${state.score + 1}  →  Level ${state.level + 1}`, CANVAS_H/2, 18, '#cccccc');
+
+  const pulse = 0.5 + 0.5 * Math.sin(time * 4);
+  ctx.fillStyle = `rgba(100,220,255,${pulse})`;
+  ctx.font = 'bold 16px monospace';
+  const t = 'CLICK or SPACE to continue';
+  ctx.fillText(t, (CANVAS_W - ctx.measureText(t).width) / 2, CANVAS_H/2 + 50);
+}
+
+function drawDeadOverlay() {
+  ctx.fillStyle = 'rgba(0,0,0,0.70)';
+  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+  ctx.shadowColor = 'rgba(255,40,40,0.9)';
+  ctx.shadowBlur = 20;
+  centeredText('YOU DIED', CANVAS_H/2 - 60, 40, '#ff4444');
+  ctx.shadowBlur = 0;
+  centeredText(`Score: ${state.score}   Best: ${state.highScore}`, CANVAS_H/2 - 10, 18, '#cccccc');
+
+  const pulse = 0.5 + 0.5 * Math.sin(time * 4);
+  ctx.fillStyle = `rgba(255,150,150,${pulse})`;
+  ctx.font = 'bold 16px monospace';
+  const t = 'CLICK or SPACE to try again';
+  ctx.fillText(t, (CANVAS_W - ctx.measureText(t).width) / 2, CANVAS_H/2 + 50);
+}
+
+function drawPauseOverlay() {
+  ctx.fillStyle = 'rgba(0,0,0,0.72)';
+  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+  const glow = 0.6 + 0.4 * Math.sin(time * 1.5);
+  ctx.shadowColor = `rgba(100,180,255,${glow})`;
+  ctx.shadowBlur = 18;
+  centeredText('PAUSED', CANVAS_H/2 - 55, 40, '#88ccff');
+  ctx.shadowBlur = 0;
+
+  centeredText('ESC — resume', CANVAS_H/2 + 8,  17, '#aaaaaa');
+  centeredText('R   — restart', CANVAS_H/2 + 32, 17, '#aaaaaa');
+}
+
+// ─── Input ───────────────────────────────────────────────────────────────────
+window.addEventListener('keydown', e => {
+  const key = e.key.toLowerCase();
+  ensureAudio();
+  if (state.keys) state.keys[key] = true;
+
+  if (key === 'escape') {
+    e.preventDefault();
+    if (state.phase === 'PLAYING') {
+      state.phase = 'PAUSED';
+      if (audioCtx) audioCtx.suspend();
+    } else if (state.phase === 'PAUSED') {
+      state.phase = 'PLAYING';
+      if (audioCtx) audioCtx.resume();
+    }
+    return;
+  }
+
+  if (key === 'r' && state.phase === 'PAUSED') {
+    if (audioCtx) audioCtx.resume();
+    restartGame();
+    return;
+  }
+
+  if (key === ' ') {
+    e.preventDefault();
+    handleAdvance();
+  }
+});
+window.addEventListener('keyup', e => {
+  if (state.keys) state.keys[e.key.toLowerCase()] = false;
+});
+
+canvas.addEventListener('mousemove', e => {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = CANVAS_W / rect.width;
+  const scaleY = CANVAS_H / rect.height;
+  if (state.mouse) {
+    state.mouse.x = (e.clientX - rect.left) * scaleX;
+    state.mouse.y = (e.clientY - rect.top)  * scaleY;
+  }
+});
+
+canvas.addEventListener('click', e => {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = CANVAS_W / rect.width;
+  const scaleY = CANVAS_H / rect.height;
+  const mx = (e.clientX - rect.left) * scaleX;
+  const my = (e.clientY - rect.top)  * scaleY;
+
+  ensureAudio();
+
+  if (!state.phase) { handleAdvance(); return; }
+
+  if (state.phase === 'START') { handleAdvance(); return; }
+  if (state.phase === 'LEVEL_COMPLETE') { handleAdvance(); return; }
+  if (state.phase === 'DEAD') { handleAdvance(); return; }
+
+  // Shoot
+  if (state.phase === 'PLAYING') {
+    shootBullet(mx, my);
+  }
+});
+
+function handleAdvance() {
+  if (!state.phase || state.phase === 'START') {
+    initGame();
+    startMusic();
+  } else if (state.phase === 'LEVEL_COMPLETE') {
+    advanceLevel();
+  } else if (state.phase === 'DEAD') {
+    restartGame();
+  }
+}
+
+function shootBullet(mx, my) {
+  const p = state.player;
+  const dx = mx - p.x, dy = my - p.y;
+  const len = Math.sqrt(dx*dx + dy*dy);
+  if (len === 0) return;
+  sfxShoot();
+  state.bullets.push({
+    x: p.x, y: p.y,
+    vx: (dx/len) * BULLET_SPEED,
+    vy: (dy/len) * BULLET_SPEED,
+    distanceTraveled: 0
+  });
+}
+
+// ─── Game Loop ────────────────────────────────────────────────────────────────
+let lastTime = null;
+
+function gameLoop(ts) {
+  if (lastTime === null) lastTime = ts;
+  let dt = (ts - lastTime) / 1000;
+  lastTime = ts;
+  dt = Math.min(dt, 0.05); // cap at 50ms
+  time += dt;
+
+  if (state.phase === 'PLAYING') {
+    updatePlayer(dt);
+    updateEnemies(dt);
+    updateBullets(dt);
+    checkLevelComplete();
+    checkDeath();
+  }
+
+  render();
+  requestAnimationFrame(gameLoop);
+}
+
+// ─── Bootstrap ───────────────────────────────────────────────────────────────
+state = { phase: 'START', keys: {}, mouse: { x: CANVAS_W/2, y: CANVAS_H/2 } };
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
