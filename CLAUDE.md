@@ -26,6 +26,16 @@ Everything lives in `game.html` — HTML shell, inline CSS, and all JavaScript i
 10. **Input** — keyboard (`state.keys` map) + mouse position tracked on `canvas`. ESC toggles PAUSED (also suspends/resumes `AudioContext`). R restarts when paused.
 11. **Game loop** — `requestAnimationFrame`, `dt` capped at 50 ms. Updates only run when `phase === 'PLAYING'`; render always runs.
 
+## Workflow
+
+After any change is made and confirmed working by the user, commit and push immediately to keep the GitHub changelog active:
+
+```
+git add game.html
+git commit -m "short description of the change"
+git push
+```
+
 ## Key constraints
 
 - `COLS` and `ROWS` must remain **odd** — the DFS maze algorithm requires it.
